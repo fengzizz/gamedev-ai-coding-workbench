@@ -1,0 +1,8 @@
+SCHEMA_VERSION=1
+LINUX_GIT=/usr/bin/git
+WINDOWS_GIT=/mnt/c/Program Files/Git/cmd/git.exe
+WSLPATH=/usr/bin/wslpath
+BUILTIN_COMMANDS=/usr/local/libexec/wsl-git-scan-guard/builtin-commands.txt
+AUDIT_MAX_BYTES=1048576
+AUDIT_GENERATIONS=3
+AUDIT_SUPPRESS_SECONDS=30

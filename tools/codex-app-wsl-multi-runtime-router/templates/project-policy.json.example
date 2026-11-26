@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 3,
+  "globalCodexMode": "project-policy",
+  "globalCodexModeRevision": 0,
+  "registeredProjectRoots": [],
+  "projects": {
+    "/absolute/wsl/project-root": {
+      "allowLocalCodex": false,
+      "allowEnvHook": false,
+      "codexMode": "legacy",
+      "codexModeRevision": 0,
+      "listEnabled": true,
+      "updatedAt": "2026-01-01T00:00:00Z"
+    }
+  }
+}

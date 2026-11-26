@@ -1,0 +1,25 @@
+#!/usr/bin/env sh
+set -eu
+
+entry="$(readlink -f -- "$0")"
+CODEX_RUNTIME_ROOT="$(dirname -- "$entry")"
+export CODEX_RUNTIME_ROOT
+unset CODEX_DESKTOP_ROUTER
+
+if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
+  exec python3 "$CODEX_RUNTIME_ROOT/codex-desktop-router.py" --desktop-probe-version
+fi
+
+app_server=0
+for arg in "$@"; do
+  if [ "$arg" = "app-server" ]; then
+    app_server=$((app_server + 1))
+  fi
+done
+if [ "$app_server" -ne 1 ]; then
+  printf '%s\n' 'Usage: codex-desktop-wsl-bridge --version | [OPTIONS] app-server [OPTIONS]' >&2
+  exit 2
+fi
+
+export CODEX_ROUTER_DESKTOP_ENTRY=bridge
+exec "$CODEX_RUNTIME_ROOT/codex-desktop-wrapper.sh" "$@"

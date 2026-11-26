@@ -1,0 +1,5 @@
+# >>> wsl-git-scan-guard >>>
+_wsl_git_scan_guard_root="$HOME/.git-hook"
+[ -r "$_wsl_git_scan_guard_root/activate.sh" ] && . "$_wsl_git_scan_guard_root/activate.sh"
+unset _wsl_git_scan_guard_root
+# <<< wsl-git-scan-guard <<<
