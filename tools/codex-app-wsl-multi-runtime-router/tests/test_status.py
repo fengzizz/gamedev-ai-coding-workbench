@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -88,6 +89,46 @@ class StatusToolTests(unittest.TestCase):
         self.assertNotIn("SENTINEL_WSLENV_VALUE", output)
         self.assertNotIn("SENTINEL_TOKEN", output)
         self.assertNotIn("SENTINEL_REQUEST_BODY", output)
+
+    def test_optional_cli_probe_and_version_drift(self):
+        self.write_fixture(schema=3)
+        script = self.runtime / "codex-desktop-router.py"
+        manifest = self.runtime / "router-state/runtime-manifest.json"
+        self.addCleanup(script.write_bytes, script.read_bytes())
+        self.addCleanup(manifest.write_bytes, manifest.read_bytes())
+        spy = self.root / "calls"
+        candidate = {"ok": True, "source": "public-control", "version": "codex-cli 1.0.0",
+                     "path": "/example/new/codex", "channel": "manual-stable"}
+        response = {"public": candidate, "managed": {"ok": False, "reason": "invalid"}}
+        script.write_text(f"""#!/bin/sh
+test "$1" = --probe-public-selection || exit 2
+echo called >> '{spy}'
+echo SENTINEL_TOKEN >&2
+echo '{json.dumps(response)}'
+""")
+        metadata = json.loads(manifest.read_text())
+        metadata["files"][script.name]["sha256"] = hashlib.sha256(script.read_bytes()).hexdigest()
+        manifest.write_text(json.dumps(metadata))
+        self.assertEqual(self.status().returncode, 0)
+        self.assertFalse(spy.exists())
+        status = self.runtime / "desktop-router-status.sh"
+        for args, path, channel, changed in (
+            (["--strict", "--probe-cli"], "/example/old/codex", "manual-stable", "true"),
+            (["--probe-cli", "--strict"], candidate["path"], "manual-stable", "false"),
+            (["--probe-cli"], candidate["path"], None, "unknown"),
+        ):
+            control = {"codexPath": path, "codexSource": "public-control", "codexVersion": candidate["version"]}
+            if channel:
+                control["codexChannel"] = channel
+            self.write_private_json("profile-map.json", {"desktop-control": control})
+            result = self.run_program(status, *args)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn("cli_probe_status=managed ok=false", result.stdout)
+            self.assertIn("selection_changed=" + changed, result.stdout)
+            self.assert_no_sentinels(result.stdout + result.stderr)
+        for args in (["--probe-cli", "--probe-cli"], ["--bad-flag"]):
+            self.assertNotEqual(self.run_program(status, *args).returncode, 0)
+        self.assertEqual(len(spy.read_text().splitlines()), 3)
 
     def test_schema_v1_and_v2_not_started(self) -> None:
         cases = ((1, "legacy", 0), (2, "app-wsl", 1))

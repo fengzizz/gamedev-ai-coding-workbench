@@ -149,6 +149,16 @@ class ProjectPolicyMigrationTests(unittest.TestCase):
         self.assertEqual("project-local", shown["projects"][str(self.project_root)]["codexMode"])
         self.assertEqual(4, shown["projects"][str(self.project_root)]["codexModeRevision"])
 
+    def test_rejected_preflight_preserves_policy(self):
+        router_script = self.runtime_root / "codex-desktop-router.py"
+        router_script.write_text("#!/bin/sh\necho rejected >&2\nexit 1\n")
+        router_script.chmod(0o700)
+        for args in (("switch-global",), ("switch-codex", "--project-root", str(self.project_root))):
+            with self.subTest(args=args), self.assertRaises(subprocess.CalledProcessError) as error:
+                self.run_policy(*args, "--mode", "app-wsl")
+            self.assertIn("rejected", error.exception.stderr)
+            self.assertEqual(self.policy_file.read_bytes(), self.original_bytes)
+
     def test_global_switch_is_atomic_idempotent_and_overrides_effective_mode(self) -> None:
         router_script = self.runtime_root / "codex-desktop-router.py"
         router_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")

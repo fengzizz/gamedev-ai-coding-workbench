@@ -101,13 +101,13 @@ PYTHONPYCACHEPREFIX="$pycache_dir" python3 -m py_compile \
 echo "gate=syntax-and-eol status=passed"
 
 PYTHONPYCACHEPREFIX="$pycache_dir" python3 "$package_root/tests/test_router_helpers.py"
-echo "gate=router-unit-tests status=passed count=46"
+echo "gate=router-unit-tests status=passed"
 
 PYTHONPYCACHEPREFIX="$pycache_dir" python3 "$package_root/tests/test_project_policy.py"
-echo "gate=project-policy-tests status=passed count=6"
+echo "gate=project-policy-tests status=passed"
 
 PYTHONPYCACHEPREFIX="$pycache_dir" python3 "$package_root/tests/test_status.py"
-echo "gate=status-tests status=passed count=5"
+echo "gate=status-tests status=passed"
 
 PYTHONPYCACHEPREFIX="$pycache_dir" python3 "$package_root/tests/test_shared_config.py"
 echo "gate=shared-config-tests status=passed count=6"
@@ -116,7 +116,7 @@ PYTHONPYCACHEPREFIX="$pycache_dir" python3 "$package_root/tests/test_section_pos
 echo "gate=section-position-tests status=passed count=16"
 
 PYTHONPYCACHEPREFIX="$pycache_dir" python3 "$package_root/tests/test_startup_config.py"
-echo "gate=startup-config-tests status=passed count=7"
+echo "gate=startup-config-tests status=passed"
 
 sh "$package_root/scripts/manage/install-runtime.sh" --runtime-root "$dry_run_root" --dry-run
 if [[ -e "$dry_run_root" ]]; then
@@ -253,6 +253,7 @@ if [[ "$wsl_login" -eq 1 ]]; then
   [[ ! -e "$login_root" ]]
   sh "$package_root/scripts/manage/install-runtime.sh" --runtime-root "$login_root" \
     --wsl-login | grep -q '^install_result=installed$'
+  cmp "$package_root/templates/runtime-readme.txt" "$login_root/readme.txt"
   python3 -B "$package_root/tests/check-wsl-login.py" "$login_root"
   CODEX_RUNTIME_ROOT="$login_root" "$login_root/restore-runtime.sh" --latest | grep -q '^restore_result=restored$'
   [[ ! -e "$login_root/codex-desktop-wsl-login.sh" ]]

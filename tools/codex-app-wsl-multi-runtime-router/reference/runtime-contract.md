@@ -53,13 +53,14 @@
 
 ### 公版查找、WSL 预检与项目来源
 
-`resolve_public_codex` 先复探本 Router 进程内缓存的成功候选。需要重新查找时，按 `candidate_wsl_bin_roots` 的优先级扫描。
+公版在新启动时重新发现本地安装，托管版跟随 App 管理入口。安装后完整重开 Desktop，再核对控制面和工程实际版本。Router 不下载新版。存活上游继续服务，正常启动、重启和实际策略重选时重新解析。忙碌项目沿用原有延期逻辑。
 
-1. 目标 WSL 用户的 `$HOME/.codex/bin/wsl`。
-2. Windows 用户目录中的 `.codex/bin/wsl`。读取 `USERPROFILE`，缺失时用 PowerShell 查用户目录，随后转换为 WSL 路径。与前一根重复时只扫描一次。
-3. 前两根均无可用候选时，使用 WSL `PATH` 解析出的 `codex`。
+1. `resolve_public_codex` 为 control（`public-control`）和工程回退（`public-fallback`）比较 `$HOME/.local/share/codex/desktop-cli/public/current/codex` 与 `$HOME/.codex/bin/wsl/npm-X.Y.Z/bin/codex`。手工包只接受目录版本与探测结果一致的正式版。按数字比较主、次、修订号，同核心时正式版优先，同版本选托管。构建标识不参与排序。较高核心的托管预览版也可以胜出。
+2. `resolve_app_wsl_codex` 服务桥接版本探测、WSL 启动配置、托管策略预检和工程托管选择。current 存在但断链、越界或探测失败时明确报错。仅在 current 缺席时兼容旧布局，排除手工包和 PATH。普通终端仍按自身 PATH 选择。
+3. 公版没有有效现代候选时，按 WSL 用户的 `.codex/bin/wsl`、Windows 用户的 `.codex/bin/wsl`、PATH 顺序回退。Windows 根由 USERPROFILE 或 PowerShell 定位。遗留根内按修改时间降序、路径升序探测；排除托管目录、npm 子树及其别名。遗留目录仅表示位置，部署前核对来源。探测要求可执行 Linux ELF 和成功的 `--version`。现代入口探测期间若路径或文件指纹变化，重试一次。
+4. 回退手工安装时先将较新包移到扫描根外保留备份，复探选择。恢复 Router 程序不会恢复独立的 CLI 安装。
 
-逐根递归查找名为 `codex` 的文件，根内按修改时间从新到旧探测。跳过不可执行文件、解析后指向 Router 或被覆盖设置引用的路径，以及探测失败的候选。`probe_codex` 要求真实目标是可执行 Linux ELF、`--version` 在探测时限内成功退出。版本取首行，空输出记录为 `unknown`。公版查找用于 control（`public-control`）和项目回退（`public-fallback`）。`resolve_app_wsl_codex` 使用相同的前两类根及探测逻辑，不用最后的 PATH 回退。WSL 启动配置固定用 App 管理的 CLI。普通项目请求按下表解析。
+无工程上下文的 `model/list` 走 control，模型提供商、隐藏项、分页游标和错误原样转发。查询是否联网由上游决定。需要排查时在 Router 启动环境设置 `CODEX_ROUTER_MODEL_DIAGNOSTICS=1` 并重开，检查本机 Router 日志中的来源类别、总数、可见、隐藏、未知及后续页标志，或错误类别。未知项包括缺少布尔型 hidden 的条目。排查后撤销变量并重开。工程执行由相应上游负责，单独核对实际模型和首发结果。
 
 | 项目有效模式 | 行为 |
 | --- | --- |
@@ -67,6 +68,16 @@
 | `project-local` | 要求已授权且探测通过的 `./codex`。缺失、未授权、链接异常或探测失败均报错。 |
 | `app-wsl` | 使用探测通过的 App 管理 WSL CLI。该来源不可用时报告失败。 |
 | `auto` | 首先查 App 管理 WSL CLI，失败后才检查已授权的工程 CLI。两个来源都不可用时报告原因。 |
+
+### 选版案例与维护边界
+
+全局采用 `project-policy`，工程采用 `legacy` 时，按以下顺序判断。这里的“旧布局”是公版安装位置，`legacy` 是工程策略，两者相互独立。
+
+1. 工程根有可用且已授权的 `./codex`，即使工程版本较低也直接使用。工程自己的更新脚本替换它后，下一次启动重新探测同一路径。Router 不运行项目升级命令。
+2. 工程根缺少该文件和链接时，工程使用与 control 相同的公版选择算法，角色记为 `public-fallback`。工程的 Profile、SQLite 和线程仍归该工程。若文件存在但损坏或未获授权，修正文件或许可后再启动。
+3. 对同一工程启用全局 `app-wsl`，有效来源改为托管版。恢复 `project-policy` 后重新按已保存的工程模式选择。两次操作都保留原线程和数据目录。切换前应评估所有受影响的工程。
+
+例如，托管版低于手工稳定包时，control 可以选手工包，显式 `app-wsl` 工程仍用托管版。此时应分别验证 WSL 启动预检、control 模型列表和工程首发、续聊。工程所需模型缺项时核对实际响应和重定向，避免根据终端版本或单份缓存推断其余上游的能力。
 
 ### 登记、执行许可和来源切换
 
@@ -130,6 +141,8 @@
 | `router.log` 和各上游 stderr | Router 记录启动、控制面和项目上游、CLI 来源和协议错误。用同一时间窗口与 App 操作关联。 |
 
 [状态脚本](../scripts/manage/desktop-router-status.sh)报告 `manifest_status`、`entry_mode`、`entry_status`、`shared_config_status`、事务状态、运行进程和权限。在成功启动的机器上，严格权限检查仍可能报错。`--strict` 在有错误时退出 1，按 `error=` 定位，保留确有需要的可执行文件权限。清单校验失败时，先确认运行时根，再核对缺失、哈希或模式异常的目标。入口检查失败时另查 Bash 登录区块及 Windows 覆盖值。
+
+`--probe-cli` 比较上次记录与本地候选，`unknown` 表示证据不足，`--strict` 继续检查部署错误。默认只显示记录，显式探测会执行候选的版本命令。查看 `control_cli_status`、`project_codex_status` 的渠道和 `selection_changed`，对照 `cli_probe_status` 中 public、managed 两项。true 表示路径、版本或渠道有差异，false 表示三项一致，n/a 表示工程专版。探测失败看 reason，检查当前 PATH 和安装。探测不运行工程钩子，策略变化另查工程预检。上次选择记录可能早于握手完成，需对照本次进程。
 
 ### 本机程序恢复
 

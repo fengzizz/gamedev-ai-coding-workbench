@@ -4,7 +4,32 @@
 
 本指南供部署人员和 AI Agent 在 Windows 打包版 Codex Desktop 使用 WSL2 时安装和核对 Router，对应现行 **WSL Bash 登录入口 `wsl-login`**。从部署者已经选定的部署包目录开始。日常部署以安装预演、状态检查和实际聊天为验收依据。
 
-Router 让 Desktop 的宿主请求使用公版 CLI 和 `desktop-control`，让已登记工作区按需使用各自的 Profile、App Server、会话文件和 SQLite。新聊天用工作目录定位专库，已有线程用原来的 `threadId` 找回归属。确认是同一物理目录的大小写和 Windows／WSL 路径写法复用同一 Profile。未登记目录走 control，不分配专库。项目只在确有需要并获得授权时使用工程自带的 `./codex` 或 `codex_env.sh`。
+### 1.1 部署设计与原则
+
+**常规部署采用全局 `project-policy` 和工程 `legacy`。工程根有已授权、可用的 `./codex` 就用它，缺失才使用公版。** 即使工程版较旧，Router 也尊重工程的版本选择。项目自己的更新脚本负责升级，Router 调用已授权的环境钩子时只执行 `check`、`prepare --no-update`、`print-env`。部署或修复公版时保留工程文件、更新脚本和已有执行许可。
+
+部署时依次判断三件事。
+
+1. **这次请求归哪个库？** 新聊按工作目录匹配登记根，同一物理目录的 Windows、WSL 和大小写别名复用同一 Profile。已有线程按 `threadId` 回原库。未登记的新工作区走 `desktop-control`。工程回退公版时仍用工程自己的 `CODEX_HOME`、SQLite 和会话目录，`config.toml` 链接到共享配置。换 CLI 无需迁移目录、删除映射或重新登记。
+2. **谁选择可执行文件？** control 使用公版。工程先看全局覆盖，再看工程模式，按 §1.2 选择。登记只决定是否分库，执行 `./codex` 和 `codex_env.sh` 各需独立授权。发现未授权、无效或断链的本地文件时，默认模式会报错，避免悄悄换版本。
+3. **从哪里判断模型可用？** 无工程上下文的 `model/list` 由 control 返回，首发和续聊由线程所属上游执行。不同上游的目录可以不同。模型缺项先按 §6.1 定位，工程可用性以实际选定模型的首发、续聊及重定向结果为准。
+
+### 1.2 如何判断实际使用的 CLI
+
+公版是 Router 从本机已安装候选中选出的 CLI。托管版由 App 的 WSL 安装入口提供，也是公版候选之一。工程版只来自工程根的 `./codex`。普通终端的 `codex --version` 反映当前 PATH。WSL 启动配置预检使用托管版，因此预检、终端和运行中的工程可以显示不同版本。
+
+先读 §4.4 的 `show` 输出。全局 `globalCodexMode=app-wsl` 时，所有工程按 `app-wsl` 执行，control 仍用公版。全局为 `project-policy` 时，读取各工程的 `codexMode`。无工程条目时默认 `legacy`，本地执行和环境钩子默认关闭。
+
+| 有效模式 | 工程根有已授权且可用的 CLI | 工程根缺少 CLI |
+| --- | --- | --- |
+| `legacy`（常规） | 使用工程版，无版本比较 | 使用公版，保留工程库 |
+| `project-local`（要求固定工程版） | 使用工程版 | 报错 |
+| `app-wsl`（显式托管） | 使用托管版 | 使用托管版 |
+| `auto`（托管优先） | 托管不可用时才尝试工程版 | 托管不可用时报错 |
+
+**升级时先保留既有策略。** 例如工程有自己的更新脚本且版本低于公版，常规模式仍选工程版。另一个工程没有本地 CLI 且显式配置了 `app-wsl`，它会选托管版，即使手工安装的公版更高。仅在有意改变工程来源时使用 §4.4 的切换命令。切换全局模式会影响其他工程。
+
+日常操作从 §2 准备环境，按 §4 安装、§5 验收。异常按 §6 的现象定位。候选目录、排序和探测失败处理见[运行契约 §3](reference/runtime-contract.md#3-cli-来源与项目策略)。安装后可从运行时根的 `readme.txt` 快速查阅规则和命令。
 
 ## 2. 准备目标环境
 
@@ -38,7 +63,7 @@ powershell.exe -NoProfile -NonInteractive -Command '[Environment]::GetFolderPath
 
 ### 2.2 CLI、认证和工程执行许可
 
-公版候选按 WSL 用户的 `$HOME/.codex/bin/wsl`、Windows 用户目录换算成 WSL 路径后的 `.codex/bin/wsl`、WSL `PATH` 的顺序查找。逐根核对候选，实际 control 的版本以 Router 日志为准。WSL 启动预检还需要前两个位置至少有一个可用的 App 管理 WSL CLI。若缺失，先用官方 Desktop WSL 入口完成一次正常连接并检查 App 安装的 CLI，再启用 Router。逐根选取、版本探测和各类 CLI 的用途见[运行契约的 CLI 来源](reference/runtime-contract.md#3-cli-来源与项目策略)。
+公版在新启动时重新发现本地安装，托管版跟随 App 管理入口。安装后完整重开 Desktop，再核对控制面和工程实际版本。公版在托管 current 与已安装的 npm 稳定包之间按版本选择，缺少有效现代候选时再查遗留目录和 PATH。WSL 启动预检与 `app-wsl` 要求可用的托管入口，current 缺席时兼容遗留布局。切换前验证托管启动预检、公版模型列表，并按 §1.2 验证实际承担工程请求的 CLI 能首发和续聊。必需来源验证失败时保留原部署，先修复对应安装。见[运行契约的 CLI 来源](reference/runtime-contract.md#3-cli-来源与项目策略)。
 
 可手工检查已信任的候选。第一条应显示 ELF 魔数 `7f 45 4c 46`，第二条应成功退出并给出版本。工程确需自带 CLI 时，审查并明确授权后，对 `"$project_root/codex"` 执行同样检查。工程钩子获授权前，检查其 `check`、`prepare --no-update` 和 `print-env` 是否符合[钩子契约](reference/runtime-contract.md#工程钩子)。
 
@@ -190,7 +215,14 @@ policy_tool="$router_runtime_root/project-policy.sh"
   --local-codex deny --env-hook deny --global-list enable --codex-mode legacy
 ```
 
-工程需要使用已授权且核验过的 `./codex` 时，可以设置 `project-local`。
+工程有已审查、已授权的 `./codex`，希望用工程版且允许文件缺失时回退公版，使用以下常规配置。示例假定没有环境钩子且允许全局历史。已有钩子或不同历史设置的工程先按 `show` 结果调整对应参数。
+
+```bash
+"$policy_tool" set --project-root "$project_root" \
+  --local-codex allow --env-hook deny --global-list enable --codex-mode legacy
+```
+
+若工程要求固定工程版，缺失时必须停止，才使用 `project-local`。
 
 ```bash
 "$policy_tool" set --project-root "$project_root" \
@@ -198,6 +230,15 @@ policy_tool="$router_runtime_root/project-policy.sh"
 ```
 
 `set` 同时写入许可、来源模式和历史策略，执行后用 `show` 核对。如果只需切换既有 CLI 来源，可按[运行契约](reference/runtime-contract.md#3-cli-来源与项目策略)使用 `switch-codex` 或 `switch-global`，核对应用结果后再进行后续工作。
+
+若已有授权和历史设置正确，只需把单个工程从显式托管切回项目优先，先确认全局为 `project-policy`，再执行以下命令。若全局覆盖仍生效，工程设置只会保留为将来恢复时的选择。
+
+```bash
+"$policy_tool" switch-codex --project-root "$project_root" --mode legacy
+"$policy_tool" show --project-root "$project_root"
+```
+
+模式切换会预检候选，可能执行已授权的环境钩子。忙碌工程可暂时显示 `pending`，等请求完成后核对 `switch_status` 和生效版本。单独改变执行许可、替换工程文件或安装新版后完整重开 Desktop，确保新进程使用新环境。
 
 ### 4.5 核对共享配置并启用入口
 
@@ -227,10 +268,12 @@ readlink -f "$router_runtime_root/desktop-control/home/config.toml"
 
 ## 5. 验收正常用法
 
-1. 从 App 完全退出后按正常方式重开，连接目标 WSL。在 WSL 执行 `"$router_runtime_root/desktop-router-status.sh" --strict`，核对 `transaction_status=clean`、`manifest_status=ok`、`entry_mode=wsl-login`、`entry_status=enabled`、`shared_config_status=ok`，以及本次进程。对照 `router-state/router.log` 的 `router start entry=wsl-login` 和上游启动记录，确认来自本次启动。
-2. 在同一 App 窗口打开已登记项目的**新聊天**，确认模型可用，发送一条消息并收到首轮回复。核对 `profile-map.json` 中的项目归属、`codexSource`、`codexPath`、`codexVersion`，以及 `thread-map.json` 的新线程归属。
+1. 从 App 完全退出后按正常方式重开，连接目标 WSL。在 WSL 执行 `"$router_runtime_root/desktop-router-status.sh" --strict --probe-cli`，核对 `transaction_status=clean`、`manifest_status=ok`、`entry_mode=wsl-login`、`entry_status=enabled`、`shared_config_status=ok`，以及本次进程。对照 `router-state/router.log` 的 `router start entry=wsl-login` 和上游启动记录，确认来自本次启动。对照 `control_cli_status`、`cli_probe_status` 和 `/proc/<PID>/exe`。若 `selection_changed=true`，核对安装变化与启动环境后完整重开。
+2. 在同一 App 窗口打开已登记项目的**新聊天**，确认模型可用，发送一条消息并收到首轮回复。核对 `profile-map.json` 中的项目归属、`codexSource`、`codexPath`、`codexVersion`、`codexChannel`，以及 `thread-map.json` 的新线程归属。
 3. 从项目历史重开该聊天并发送第二条消息。第二条消息收到回复且回到同一 `threadId` 和同一 Profile 时通过。仅模型就绪、已能读历史或 Router 进程存在时，首发尚未验证。
 4. 需要抽查目录规则时，核对同一物理目录的两种写法共用原 Profile，并抽查未登记目录走 control 且 `profile-map.json` 不新增项目专库。App 已统一目录写法时，用现有 Router 用例检查别名与分配规则。
+
+**读状态时先区分上次选择和下次候选。** `control_cli_status` 和 `project_codex_status` 来自映射记录，`cli_probe_status` 的 public 和 managed 来自本次本地探测。公版回退的角色为 `public-fallback`，工程版为 `project-local`，托管版为 `app-wsl`。工程专版显示 `selection_changed=n/a`，旧记录缺字段或探测失败可能显示 `unknown`。状态工具只列出有策略条目的工程，仅登记的工程另查启动日志和映射。相同版本也要核对真实路径。若工程仅更换 CLI，核对原 Profile、`home/`、`sqlite/` 和原线程归属均一致。
 
 分别报告清单、入口、严格权限检查和聊天结果。严格模式在有 `error=` 时返回 1，只有 `warning=` 时可以返回 0。按实际输出处理权限问题。不要对整个运行时递归修改模式，Profile 中的可执行插件需要正确的用户执行位。
 
@@ -239,6 +282,8 @@ readlink -f "$router_runtime_root/desktop-control/home/config.toml"
 ### 6.1 按链路定位失败
 
 先读状态，再按同一次启动的时间查看 `router-state/router.log`，随后定位对应 Profile 的 `router/app-server.stderr.log`。目录与历史问题再查 `profile-map.json` 和 `thread-map.json`。避免手改映射来排查问题。
+
+**模型列表缺项时**，固定身份、提供商、版本和初始化参数，分别检查直连上游与 Router 的 `model/list` 全部分页及隐藏标志。直连缺项查上游版本、登录与服务端目录。仅路由缺项查请求归属、游标和错误。路由已返回而界面缺项时查选择器是否重新请求、读完分页及更新缓存。可以选择却无法首发时核对工程 CLI、实际模型与重定向。各 Profile 保留独立缓存。诊断开关与版本规则见[运行契约](reference/runtime-contract.md#3-cli-来源与项目策略)。
 
 入口、控制面、工程新聊和历史续聊的具体判断与绕行见[路由排查表](reference/runtime-contract.md#当前路由分流的陷阱与绕行办法)。
 

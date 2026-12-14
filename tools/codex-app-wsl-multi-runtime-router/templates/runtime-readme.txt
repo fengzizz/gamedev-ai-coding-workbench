@@ -71,6 +71,26 @@ The WSL link in ~/.local/bin points to the installed router entry.
 Use desktop-router-status.sh --strict to check both resolved commands.
 Source backups belong to the source work item, outside this install.
 
+CLI selection and updates:
+- Check project-policy.sh show --project-root /absolute/wsl/project-root.
+  Under global project-policy, the default legacy mode uses an authorized
+  ./codex even if the public CLI is newer. Only an absent file falls back
+  to public. An unauthorized, broken or invalid local CLI is an error.
+- project-local requires the local CLI. app-wsl requires the App-managed CLI.
+  auto tries managed first, then an authorized local CLI. A global app-wsl
+  override takes precedence over each project mode. Control stays public.
+- Project scripts own project CLI updates. The router runs authorized hooks
+  with check, prepare --no-update and print-env. It never upgrades the CLI.
+  Public selection compares managed current with installed npm stable
+  packages, then uses legacy locations and PATH if neither is usable.
+  Restart Desktop fully after installing a new version.
+- Run desktop-router-status.sh --strict --probe-cli to compare the last
+  recorded choice with public and managed candidates. Check router.log
+  and the running executable for the actual choice. Changing CLI keeps
+  the profile, shared config link, SQLite directory and thread ownership.
+- Control supplies the unscoped model list. Project requests execute in
+  their own upstream. Verify the selected model on a new and resumed chat.
+
 Global Codex source switch:
 - Force every project to the Codex App managed WSL Codex:
   project-policy.sh switch-global --mode app-wsl

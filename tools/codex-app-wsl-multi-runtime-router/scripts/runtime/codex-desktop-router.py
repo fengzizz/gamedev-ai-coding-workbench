@@ -25,7 +25,8 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +68,7 @@ class CodexSelection:
     path: str
     source: str
     version: str
+    channel: str = "unknown"
 
 
 stdout_lock = threading.Lock()
@@ -80,8 +82,7 @@ server_request_map: dict[str, tuple[str, Any]] = {}
 internal_waits: dict[str, tuple[str, threading.Event, dict[str, Any]]] = {}
 initial_initialize: JSON | None = None
 initial_initialized: JSON | None = None
-public_codex_cache: CodexSelection | None = None
-app_wsl_codex_cache: CodexSelection | None = None
+MODEL_DIAGNOSTICS = os.environ.get("CODEX_ROUTER_MODEL_DIAGNOSTICS") == "1"
 internal_counter = 0
 client_framing = "line"
 shutdown_started = False
@@ -145,7 +146,7 @@ def probe_codex(path_text: str, source: str, env: dict[str, str] | None = None) 
             timeout=PROBE_TIMEOUT_SECS,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(f"failed to probe {source} Codex: {resolved}: {exc}") from exc
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
@@ -294,91 +295,171 @@ def complete_policy_snapshot(policy: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def resolve_public_codex(env: dict[str, str] | None = None, source: str = "public") -> CodexSelection:
-    global public_codex_cache
-    if public_codex_cache is not None:
-        try:
-            return probe_codex(public_codex_cache.path, source, env)
-        except RuntimeError:
-            public_codex_cache = None
+VersionKey = tuple[int, int, int, bool]
+Installation = tuple[CodexSelection, VersionKey]
+VERSION_CORE = r"([0-9]+)\.([0-9]+)\.([0-9]+)"
+VERSION_SUFFIX = r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*"
 
-    blocked_paths = blocked_executable_paths()
-    for wsl_bin_root in candidate_wsl_bin_roots():
-        if not wsl_bin_root.is_dir():
+
+def parse_cli_version(line: str) -> VersionKey | None:
+    match = re.fullmatch(
+        rf"codex-cli {VERSION_CORE}(-{VERSION_SUFFIX})?(?:\+{VERSION_SUFFIX})?", line.strip()
+    )
+    if not match:
+        return None
+    try:
+        return int(match[1]), int(match[2]), int(match[3]), match[4] is None
+    except ValueError:
+        return None
+
+
+class SelectionError(RuntimeError):
+    def __init__(self, reason: str, detail: str):
+        super().__init__(detail)
+        self.reason = reason
+
+
+def candidate_snapshot(entry: Path, root: Path, blocked: set[Path]) -> tuple[Path, int, int, int, int]:
+    resolved = entry.resolve(strict=True)
+    if resolved in blocked or not resolved.is_relative_to(root):
+        raise RuntimeError(f"Disallowed Codex target: {entry}")
+    info = resolved.stat()
+    return resolved, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def probe_installation(
+    entry: Path, root: Path, blocked: set[Path], source: str, env: dict[str, str] | None, channel: str,
+) -> Installation:
+    # The installer can replace current while --version is running.
+    for attempt in range(2):
+        try:
+            before = candidate_snapshot(entry, root, blocked)
+        except (OSError, RuntimeError) as exc:
+            reason = "changed_during_probe" if attempt else "invalid"
+            raise SelectionError(reason, f"Invalid {channel} entry: {entry}") from exc
+        failure = None
+        try:
+            selection = probe_codex(str(before[0]), source, env)
+        except RuntimeError as exc:
+            failure = exc
+        try:
+            after = candidate_snapshot(entry, root, blocked)
+        except (OSError, RuntimeError):
+            after = None
+        if before != after:
             continue
-        candidates = sorted(
-            (path for path in wsl_bin_root.glob("**/codex") if path.is_file()),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
-        )
-        for candidate in candidates:
-            resolved = executable_file(str(candidate))
-            if not resolved:
-                continue
-            try:
-                if Path(resolved).resolve() in blocked_paths:
-                    continue
-            except OSError:
-                pass
-            try:
-                selection = probe_codex(resolved, source, env)
-            except RuntimeError as exc:
-                log(f"skipping invalid public Codex candidate {resolved}: {exc}")
-                continue
-            public_codex_cache = selection
-            return selection
+        if failure:
+            raise SelectionError("invalid", str(failure)) from failure
+        key = parse_cli_version(selection.version)
+        if key is None:
+            raise SelectionError("invalid", f"Invalid {channel} version at {entry}")
+        return replace(selection, channel=channel), key
+    raise SelectionError("changed_during_probe", f"Codex changed during probe: {entry}")
 
-    path_candidate = executable_file(shutil.which("codex"))
-    if path_candidate:
+
+def stable_installation(root: Path, blocked: set[Path], source: str, env: dict[str, str] | None) -> Installation | None:
+    packages = []
+    for package in root.glob("npm-*"):
+        match = re.fullmatch("npm-" + VERSION_CORE, package.name)
+        if match:
+            packages.append((tuple(map(int, match.groups())), package))
+    for version, package in sorted(packages, reverse=True):
         try:
-            if Path(path_candidate).resolve() not in blocked_paths:
-                selection = probe_codex(path_candidate, source, env)
-                public_codex_cache = selection
-                return selection
-        except OSError:
-            selection = probe_codex(path_candidate, source, env)
-            public_codex_cache = selection
-            return selection
+            real_package = package.resolve(strict=True)
+            if real_package.parent != root.resolve() or real_package.name != package.name:
+                continue
+            candidate, key = probe_installation(
+                package / "bin/codex", real_package, blocked, source, env, "manual-stable"
+            )
+        except (OSError, RuntimeError):
+            continue
+        if key == (*version, True):
+            return candidate, key
+    return None
 
-    raise RuntimeError("public Codex CLI not found")
+
+def legacy_candidates(roots: list[Path], managed_only: bool) -> Iterator[tuple[Path, str]]:
+    for index, root in enumerate(roots):
+        candidates = []
+        for path in root.glob("**/codex"):
+            if path.relative_to(root).parts[0].startswith("npm-"):
+                continue
+            try:
+                candidates.append((-path.stat().st_mtime_ns, path))
+            except (OSError, RuntimeError):
+                continue
+        for _, path in sorted(candidates):
+            yield path, "legacy-wsl" if index == 0 else "legacy-windows"
+    if not managed_only:
+        path = shutil.which("codex")
+        if path:
+            yield Path(path), "path"
+
+
+def managed_installation(current: Path, blocked: set[Path], source: str, env: dict[str, str] | None) -> Installation | None:
+    try:
+        current.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise SelectionError("invalid", f"Cannot inspect {current}") from exc
+    return probe_installation(current / "codex", current.parent.resolve(), blocked, source, env, "managed-current")
+
+
+def select_public_candidate(
+    env: dict[str, str] | None, source: str, *, managed_only: bool, quiet: bool = False,
+) -> CodexSelection:
+    managed_root = Path.home() / ".local/share/codex/desktop-cli/public"
+    current = managed_root / "current"
+    wsl_root = Path.home() / ".codex/bin/wsl"
+    blocked = blocked_executable_paths()
+    managed = None
+    try:
+        managed = managed_installation(current, blocked, source, env)
+    except SelectionError as exc:
+        if managed_only:
+            raise
+        with contextlib.suppress(OSError, RuntimeError):
+            blocked.add((current / "codex").resolve(strict=True))
+        if not quiet:
+            log(f"managed Codex unavailable: {exc.reason}")
+    if not managed_only:
+        manual = stable_installation(wsl_root, blocked, source, env)
+        if manual and (not managed or manual[1] > managed[1]):
+            return manual[0]
+    if managed:
+        return managed[0]
+
+    # A rejected installation must not re-enter through a legacy alias or PATH.
+    roots = candidate_wsl_bin_roots()
+    excluded = [managed_root.resolve()]
+    for root in roots:
+        for package in root.glob("npm-*"):
+            with contextlib.suppress(OSError, RuntimeError):
+                excluded.append(package.resolve(strict=True))
+                blocked.add((package / "bin/codex").resolve(strict=True))
+    for path, channel in legacy_candidates(roots, managed_only):
+        try:
+            resolved = path.resolve(strict=True)
+            if resolved in blocked or any(
+                path.is_relative_to(base) or resolved.is_relative_to(base) for base in excluded
+            ):
+                continue
+            if not executable_file(str(resolved)):
+                continue
+            return replace(probe_codex(str(resolved), source, env), channel=channel)
+        except (OSError, RuntimeError):
+            continue
+    kind = "App managed WSL" if managed_only else "public"
+    raise SelectionError("unavailable", f"{kind} Codex CLI not found")
+
+
+def resolve_public_codex(env: dict[str, str] | None = None, source: str = "public") -> CodexSelection:
+    return select_public_candidate(env, source, managed_only=False)
 
 
 def resolve_app_wsl_codex(env: dict[str, str] | None = None) -> CodexSelection:
-    global app_wsl_codex_cache
-    if app_wsl_codex_cache is not None:
-        try:
-            return probe_codex(app_wsl_codex_cache.path, "app-wsl", env)
-        except RuntimeError:
-            app_wsl_codex_cache = None
-
-    blocked_paths = blocked_executable_paths()
-    failures: list[str] = []
-    for wsl_bin_root in candidate_wsl_bin_roots():
-        if not wsl_bin_root.is_dir():
-            continue
-        candidates = sorted(
-            (path for path in wsl_bin_root.glob("**/codex") if path.is_file()),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
-        )
-        for candidate in candidates:
-            resolved = executable_file(str(candidate))
-            if not resolved:
-                continue
-            try:
-                if Path(resolved).resolve() in blocked_paths:
-                    continue
-            except OSError:
-                pass
-            try:
-                selection = probe_codex(resolved, "app-wsl", env)
-            except RuntimeError as exc:
-                failures.append(str(exc))
-                continue
-            app_wsl_codex_cache = selection
-            return selection
-    detail = f"; last error: {failures[-1]}" if failures else ""
-    raise RuntimeError(f"Codex App managed WSL Codex CLI not found{detail}")
+    return select_public_candidate(env, "app-wsl", managed_only=True)
 
 
 def resolve_upstream_codex(
@@ -401,7 +482,7 @@ def resolve_upstream_codex(
         except RuntimeError as app_error:
             if local_exists and selected_policy["allowLocalCodex"]:
                 try:
-                    return probe_codex(str(project_codex), "project-local", env)
+                    return replace(probe_codex(str(project_codex), "project-local", env), channel="project-local")
                 except RuntimeError as local_error:
                     raise RuntimeError(f"auto Codex selection failed: app-wsl={app_error}; project-local={local_error}") from local_error
             raise RuntimeError(f"auto Codex selection failed: app-wsl={app_error}; project-local is unavailable or not authorized") from app_error
@@ -410,12 +491,12 @@ def resolve_upstream_codex(
             raise RuntimeError(f"project-local Codex is not authorized for project root: {project_root}")
         if not local_exists:
             raise RuntimeError(f"project-local Codex does not exist for project root: {project_root}")
-        return probe_codex(str(project_codex), "project-local", env)
+        return replace(probe_codex(str(project_codex), "project-local", env), channel="project-local")
     if not local_exists:
         return resolve_public_codex(env, "public-fallback")
     if not selected_policy["allowLocalCodex"]:
         raise RuntimeError(f"project-local Codex is not authorized for project root: {project_root}")
-    return probe_codex(str(project_codex), "project-local", env)
+    return replace(probe_codex(str(project_codex), "project-local", env), channel="project-local")
 
 
 def log(message: str) -> None:
@@ -779,6 +860,7 @@ def remember_profile_selection(
                 "codexPath": selection.path,
                 "codexSource": selection.source,
                 "codexVersion": selection.version,
+                "codexChannel": selection.channel,
                 "configuredCodexMode": mode,
                 "desiredRevision": revision,
                 "appliedRevision": revision,
@@ -883,6 +965,7 @@ def remember_profile_switch_failed(
                     "codexPath": old_selection.path,
                     "codexSource": old_selection.source,
                     "codexVersion": old_selection.version,
+                    "codexChannel": old_selection.channel,
                 }
             )
         profile_map[profile] = entry
@@ -1224,7 +1307,7 @@ class Upstream:
             log(
                 f"started upstream {self.profile} pid={self.proc.pid} "
                 f"codex_source={selection.source} codex_path={selection.path} "
-                f"codex_version={selection.version!r} project_root={self.project_root or ''}"
+                f"codex_version={selection.version!r} codex_channel={selection.channel} project_root={self.project_root or ''}"
             )
             if self.profile != CONTROL_PROFILE or restarting:
                 try:
@@ -1521,6 +1604,26 @@ def route_for_message(message: JSON) -> tuple[str, str | None]:
     return CONTROL_PROFILE, None
 
 
+def log_model_page(profile: str, message: JSON) -> None:
+    owner = "control" if profile == CONTROL_PROFILE else "project"
+    prefix = f"model/list owner={owner}"
+    if "error" in message:
+        log(f"{prefix} upstream_error")
+        return
+    result = message.get("result")
+    if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+        log(f"{prefix} invalid_shape")
+        return
+    items = result["data"]
+    flags = [item.get("hidden") for item in items if isinstance(item, dict)]
+    visible = sum(flag is False for flag in flags)
+    hidden = sum(flag is True for flag in flags)
+    cursor = result.get("nextCursor")
+    more = isinstance(cursor, str) and bool(cursor)
+    log(f"{prefix} total={len(items)} visible={visible} hidden={hidden} "
+        f"unknown={len(items) - visible - hidden} more={more}")
+
+
 def handle_upstream_message(profile: str, message: JSON) -> None:
     if "id" in message and "method" not in message:
         key = id_key(message.get("id"))
@@ -1534,6 +1637,8 @@ def handle_upstream_message(profile: str, message: JSON) -> None:
             return
         if pending:
             _, method = pending
+            if MODEL_DIAGNOSTICS and method == "model/list":
+                log_model_page(profile, message)
             update_thread_mapping_from_message(profile, message, method)
             result = message.get("result")
             if method == "thread/list" and isinstance(result, dict) and isinstance(result.get("data"), list):
@@ -2029,6 +2134,21 @@ def run_global_probe_mode(argv: list[str]) -> int:
     return 0
 
 
+def report_public_selection() -> None:
+    report = {}
+    for name, source in (("public", "public-control"), ("managed", "app-wsl")):
+        try:
+            selection = select_public_candidate(
+                os.environ.copy(), source, managed_only=name == "managed", quiet=True
+            )
+            report[name] = {"ok": True, **asdict(selection)}
+        except SelectionError as exc:
+            report[name] = {"ok": False, "reason": exc.reason}
+        except (OSError, RuntimeError):
+            report[name] = {"ok": False, "reason": "invalid"}
+    print(json.dumps(report))
+
+
 def main() -> int:
     if sys.argv[1:2] == ["--canonical-project-root"]:
         if len(sys.argv) != 3 or not Path(to_wsl_path(sys.argv[2])).expanduser().is_absolute():
@@ -2037,14 +2157,12 @@ def main() -> int:
         print(canonical_workspace_root(sys.argv[2]))
         return 0
     os.umask(0o077)
+    if sys.argv[1:] == ["--probe-public-selection"]:
+        report_public_selection()
+        return 0
     if sys.argv[1:] == ["--desktop-probe-version"]:
         try:
-            managed_cli = Path.home() / ".local/share/codex/desktop-cli/public/current/codex"
-            selection = (
-                probe_codex(str(managed_cli), "app-wsl")
-                if managed_cli.is_file()
-                else resolve_app_wsl_codex()
-            )
+            selection = resolve_app_wsl_codex(os.environ.copy())
             if not re.fullmatch(r"codex-cli [0-9][0-9A-Za-z.+-]*", selection.version):
                 raise RuntimeError("App managed WSL Codex returned an invalid version")
             print(selection.version)

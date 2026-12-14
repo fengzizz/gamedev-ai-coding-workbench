@@ -43,8 +43,6 @@ class RouterTestCase(unittest.TestCase):
         router.server_request_map.clear()
         router.internal_waits.clear()
         router.list_cursors.clear()
-        router.public_codex_cache = None
-        router.app_wsl_codex_cache = None
         router.initial_initialize = None
         router.initial_initialized = None
         router.shutdown_started = False
@@ -88,6 +86,203 @@ class RouterTestCase(unittest.TestCase):
 
 
 class SelectionTests(RouterTestCase):
+    def setUp(self):
+        super().setUp()
+        self.home = Path(self.temp.name)
+        self.current = self.home / ".local/share/codex/desktop-cli/public/current"
+        self.wsl = self.home / ".codex/bin/wsl"
+        self.windows = self.home / "windows/.codex/bin/wsl"
+        self.bin = self.home / "bin"
+        self.enterContext(mock.patch.dict(os.environ, {
+            "HOME": str(self.home), "USERPROFILE": str(self.home / "windows"), "PATH": str(self.bin)
+        }))
+
+    def install(self, entry, version):
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_text("codex-cli " + version)
+        entry.chmod(0o700)
+        return entry
+
+    @staticmethod
+    def fake_probe(path, source, env):
+        return router.CodexSelection(path, source, Path(path).read_text())
+
+    def test_public_upgrade_and_rollback_in_one_process(self):
+        manual = self.install(self.wsl / "npm-0.177.4/bin/codex", "0.177.4")
+        managed = self.install(self.current / "codex", "0.171.0-alpha.13")
+        with mock.patch.object(router, "probe_codex", side_effect=self.fake_probe) as probe, mock.patch.object(
+            router, "candidate_wsl_bin_roots", side_effect=AssertionError("unexpected legacy scan")
+        ):
+            for version, expected in [("0.171.0-alpha.13", manual), ("0.180.0", managed),
+                                      ("0.177.4", managed), ("0.177.4-alpha.2", manual),
+                                      ("0.171.0-alpha.13", manual)]:
+                self.install(managed, version)
+                chosen = router.resolve_upstream_codex(None, {})
+                channel = "managed-current" if expected == managed else "manual-stable"
+                self.assertEqual(chosen, router.CodexSelection(str(expected), "public-control", expected.read_text(), channel))
+                probe.reset_mock()
+                strict = router.resolve_app_wsl_codex({})
+                self.assertEqual(strict, router.CodexSelection(str(managed), "app-wsl", managed.read_text(), "managed-current"))
+                probe.assert_called_once_with(str(managed), "app-wsl", {})
+
+    def test_project_updates_take_precedence_over_newer_public_cli(self):
+        root = self.project()
+        self.authorize(root)
+        local = root / "codex"
+        public = self.install(self.current / "codex", "3.0.0")
+        with mock.patch.object(router, "probe_codex", side_effect=self.fake_probe) as probe:
+            for version in ("1.0.0", "2.0.0"):
+                self.install(root / "staged", version).replace(local)
+                chosen = router.resolve_upstream_codex(str(root), {})
+                self.assertEqual(chosen.path, str(local))
+                self.assertEqual(chosen.version, "codex-cli " + version)
+                probe.assert_called_once_with(str(local), "project-local", {})
+                probe.reset_mock()
+            local.unlink()
+            fallback = router.resolve_upstream_codex(str(root), {})
+            self.assertEqual((fallback.source, fallback.path), ("public-fallback", str(public)))
+        local.symlink_to("missing")
+        with self.assertRaisesRegex(RuntimeError, "cannot be resolved"):
+            router.resolve_upstream_codex(str(root), {})
+
+    def test_global_override_preserves_project_profile_and_control_source(self):
+        root = self.project()
+        self.authorize(root)
+        policy = json.loads(router.PROJECT_POLICY_FILE.read_text())
+        policy.update(schemaVersion=3, registeredProjectRoots=[str(root)])
+        self.install(root / "codex", "1.0.0")
+        self.install(self.current / "codex", "2.0.0")
+        self.install(self.wsl / "npm-3.0.0/bin/codex", "3.0.0")
+        router.PROJECT_POLICY_FILE.write_text(json.dumps(policy))
+        profile, project_root = router.route_from_cwd(str(root))
+        self.assertNotEqual(profile, router.CONTROL_PROFILE)
+        home = router.RUNTIME_ROOT / profile / "home"
+        sqlite = router.RUNTIME_ROOT / profile / "sqlite"
+        home.mkdir(parents=True)
+        sqlite.mkdir()
+        router.thread_map["existing"] = profile
+        resume = {"method": "thread/resume", "params": {"threadId": "existing"}}
+        with mock.patch.object(router, "probe_codex", side_effect=self.fake_probe):
+            for mode, channel in (("project-policy", "project-local"), ("app-wsl", "managed-current"),
+                                  ("project-policy", "project-local")):
+                policy["globalCodexMode"] = mode
+                router.PROJECT_POLICY_FILE.write_text(json.dumps(policy))
+                owner, mapped_root = router.route_for_message(resume)
+                self.assertEqual((owner, mapped_root), (profile, project_root))
+                upstream = router.Upstream(owner, mapped_root, ["app-server"])
+                env = upstream.app_server_env(self.home / "stderr.log")
+                self.assertEqual(env["CODEX_HOME"], str(home))
+                self.assertEqual(env["CODEX_SQLITE_HOME"], str(sqlite))
+                self.assertEqual(router.resolve_upstream_codex(mapped_root, env).channel, channel)
+                self.assertEqual(router.resolve_upstream_codex(None, {}).channel, "manual-stable")
+
+    def test_manual_version_order_and_legacy_exclusions(self):
+        self.install(self.wsl / "npm-0.9.0/bin/codex", "0.9.0")
+        best = self.install(self.wsl / "npm-0.10.0/bin/codex", "0.10.0")
+        self.install(self.wsl / "npm-0.11.0/bin/codex", "0.8.0")
+        legacy = self.install(self.windows / "codex", "0.7.0")
+        (self.wsl / "codex").symlink_to(best)
+        with mock.patch.object(router, "probe_codex", side_effect=self.fake_probe) as probe:
+            self.assertEqual(router.resolve_public_codex().path, str(best))
+            probe.reset_mock()
+            self.assertEqual(router.resolve_app_wsl_codex().channel, "legacy-windows")
+            probe.assert_called_once_with(str(legacy), "app-wsl", None)
+            self.install(self.current / "codex", "0.180.0")
+            self.install(self.wsl / "npm-0.182.0/bin/codex", "0.179.0")
+            valid = self.install(self.wsl / "npm-0.181.0/bin/codex", "0.181.0")
+            self.assertEqual(router.resolve_public_codex().path, str(valid))
+
+    def test_broken_current_path_and_rejected_aliases(self):
+        path = self.install(self.bin / "codex", "1.0.0")
+        with mock.patch.object(router, "probe_codex", side_effect=self.fake_probe):
+            self.assertEqual(router.resolve_public_codex().channel, "path")
+            with self.assertRaises(router.SelectionError):
+                router.resolve_app_wsl_codex()
+            self.current.parent.mkdir(parents=True)
+            self.current.symlink_to("missing")
+            manual = self.install(self.wsl / "npm-1.1.0/bin/codex", "1.1.0")
+            self.assertEqual(router.resolve_public_codex().path, str(manual))
+            with self.assertRaisesRegex(router.SelectionError, "Invalid"):
+                router.resolve_app_wsl_codex()
+            self.install(manual, "1.0.0")
+            path.unlink()
+            path.symlink_to(manual)
+            (self.wsl / "codex").symlink_to(manual)
+            with self.assertRaises(router.SelectionError):
+                router.resolve_public_codex()
+
+    def test_current_retarget_and_unstable_install(self):
+        first = self.install(self.current.parent / "a/codex", "1.0.0")
+        second = self.install(self.current.parent / "b/codex", "2.0.0")
+        self.current.symlink_to(first.parent)
+
+        def probe(path, source, env):
+            self.current.unlink()
+            self.current.symlink_to(second.parent if Path(path) == first else first.parent)
+            return self.fake_probe(path, source, env)
+
+        with mock.patch.object(router, "probe_codex", side_effect=probe) as unstable:
+            with self.assertRaises(router.SelectionError) as error:
+                router.resolve_app_wsl_codex()
+            self.assertEqual(error.exception.reason, "changed_during_probe")
+            self.assertEqual(unstable.call_count, 2)
+
+        def switch_once(path, source, env):
+            if Path(path) == first:
+                return probe(path, source, env)
+            return self.fake_probe(path, source, env)
+
+        with mock.patch.object(router, "probe_codex", side_effect=switch_once):
+            self.assertEqual(router.resolve_app_wsl_codex().path, str(second))
+
+    def test_same_path_replacement_and_disappearing_candidate(self):
+        current = self.install(self.current / "codex", "1.0.0")
+        staged = self.install(self.current / "staged", "2.0.0")
+
+        def replace_once(path, source, env):
+            result = self.fake_probe(path, source, env)
+            if staged.exists():
+                staged.replace(current)
+            return result
+
+        with mock.patch.object(router, "probe_codex", side_effect=replace_once) as probe:
+            self.assertEqual(router.resolve_app_wsl_codex().version, "codex-cli 2.0.0")
+            self.assertEqual(probe.call_count, 2)
+
+        def remove_entry(path, source, env):
+            current.unlink()
+            raise RuntimeError("removed")
+
+        with mock.patch.object(router, "probe_codex", side_effect=remove_entry):
+            with self.assertRaises(router.SelectionError) as error:
+                router.resolve_app_wsl_codex()
+            self.assertEqual(error.exception.reason, "changed_during_probe")
+
+    def test_invalid_managed_version_and_escaped_manual_entry(self):
+        self.install(self.current / "codex", "invalid")
+        external = self.install(self.bin / "codex", "1.0.0")
+        manual = self.wsl / "npm-1.0.0/bin/codex"
+        manual.parent.mkdir(parents=True)
+        manual.symlink_to(external)
+        with mock.patch.object(router, "probe_codex", side_effect=self.fake_probe) as probe:
+            with self.assertRaises(router.SelectionError):
+                router.resolve_public_codex()
+            self.assertEqual(probe.call_count, 1)
+            with self.assertRaises(router.SelectionError):
+                router.resolve_app_wsl_codex()
+        self.assertGreater(router.parse_cli_version("codex-cli 2.0.0+build.1"),
+                           router.parse_cli_version("codex-cli 2.0.0-alpha.2"))
+        self.assertIsNone(router.parse_cli_version("codex-cli 2.0.0 unexpected"))
+
+    def test_probe_uses_empty_stdin_and_timeout(self):
+        path = self.install(self.bin / "codex", "1.0.0")
+        path.write_bytes(b"\x7fELF")
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("codex", 5)) as run:
+            with self.assertRaisesRegex(RuntimeError, "failed to probe"):
+                router.probe_codex(str(path), "public")
+            self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+            self.assertEqual(run.call_args.kwargs["timeout"], router.PROBE_TIMEOUT_SECS)
+
     def test_windows_profile_probe_never_inherits_the_rpc_stream(self) -> None:
         with (
             mock.patch.dict(os.environ, {}, clear=True),
@@ -127,7 +322,7 @@ class SelectionTests(RouterTestCase):
         root = self.project()
         (root / "codex").touch()
         self.authorize(root)
-        expected = router.CodexSelection(str(root / "codex"), "project-local", "codex 2.0")
+        expected = router.CodexSelection(str(root / "codex"), "project-local", "codex 2.0", "project-local")
         with mock.patch.object(router, "probe_codex", return_value=expected) as probe:
             actual = router.resolve_upstream_codex(str(root), {})
         self.assertEqual(actual, expected)
@@ -224,7 +419,7 @@ class SelectionTests(RouterTestCase):
         root = self.project()
         (root / "codex").touch()
         self.authorize(root, mode="auto", revision=1)
-        expected = router.CodexSelection(str(root / "codex"), "project-local", "codex 2.0")
+        expected = router.CodexSelection(str(root / "codex"), "project-local", "codex 2.0", "project-local")
         with mock.patch.object(router, "resolve_app_wsl_codex", side_effect=RuntimeError("missing")), mock.patch.object(
             router, "probe_codex", return_value=expected
         ):
@@ -235,7 +430,7 @@ class SelectionTests(RouterTestCase):
         root = self.project()
         (root / "codex").touch()
         self.authorize(root)
-        expected = router.CodexSelection(str(root / "codex"), "project-local", "codex 2.0")
+        expected = router.CodexSelection(str(root / "codex"), "project-local", "codex 2.0", "project-local")
         with mock.patch.object(router, "probe_codex", return_value=expected), mock.patch.object(
             router, "resolve_app_wsl_codex"
         ) as app_resolver:
@@ -277,8 +472,8 @@ for line in sys.stdin:
         target_path = Path(self.temp.name) / "target-codex"
         self.write_fake_app_server(old_path, "success")
         self.write_fake_app_server(target_path, target_behavior)
-        old = router.CodexSelection(str(old_path), "project-local", "codex old")
-        target = router.CodexSelection(str(target_path), "app-wsl", "codex target")
+        old = router.CodexSelection(str(old_path), "project-local", "codex old", "project-local")
+        target = router.CodexSelection(str(target_path), "app-wsl", "codex target", "managed-current")
         env = dict(os.environ)
         env["FAKE_OLD_CODEX"] = str(old_path)
         router.initial_initialize = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
@@ -379,6 +574,56 @@ for line in sys.stdin:
             router.forward_client_message(turn, [])
             upstream.assert_called_with(profile, str(root), [])
             upstream.return_value.send.assert_called_with(turn)
+
+    def test_model_pages_are_transparent_and_diagnostics_are_redacted(self):
+        params = {"modelProvider": "private-provider", "includeHidden": True, "limit": 3}
+        page = {"data": [{"id": "private-model", "hidden": False}, {"hidden": True}, {}],
+                "nextCursor": "private-cursor"}
+        for encode in (router.encode_json_line, router.encode_content_length):
+            with mock.patch.object(router, "get_upstream") as upstream, mock.patch.object(
+                router, "write_stdout"
+            ) as output, mock.patch.object(router, "log") as log, mock.patch.object(router, "MODEL_DIAGNOSTICS", True):
+                first = {"id": 1, "method": "model/list", "params": params}
+                decoded, _ = router.read_message(io.BytesIO(encode(first)))
+                router.forward_client_message(decoded, [])
+                upstream.assert_called_once_with(router.CONTROL_PROFILE, None, [])
+                upstream.return_value.send.assert_called_once_with(first)
+                turn = {"id": 2, "method": "turn/start", "params": {"cwd": "/example/project"}}
+                with mock.patch.object(router, "route_from_cwd", return_value=("project", "/example/project")):
+                    router.forward_client_message(turn, [])
+                upstream.assert_called_with("project", "/example/project", [])
+                project = {"id": 2, "result": {}}
+                router.handle_upstream_message("project", project)
+                response = {"id": 1, "result": page}
+                router.handle_upstream_message(router.CONTROL_PROFILE, response)
+                self.assertEqual(output.call_args_list, [mock.call(project), mock.call(response)])
+                log.assert_called_once_with("model/list owner=control total=3 visible=1 hidden=1 unknown=1 more=True")
+                second = {"id": 3, "method": "model/list", "params": dict(params, cursor=page["nextCursor"])}
+                router.forward_client_message(second, [])
+                upstream.return_value.send.assert_called_with(second)
+                last = {"id": 3, "result": {"data": [{"id": "private-target", "hidden": False}], "nextCursor": None}}
+                router.handle_upstream_message(router.CONTROL_PROFILE, last)
+                output.assert_called_with(last)
+                log.assert_called_with("model/list owner=control total=1 visible=1 hidden=0 unknown=0 more=False")
+                router.forward_client_message(first, [])
+                error = {"id": 1, "error": {"message": "private-error"}}
+                router.handle_upstream_message(router.CONTROL_PROFILE, error)
+                output.assert_called_with(error)
+                log.assert_called_with("model/list owner=control upstream_error")
+                router.forward_client_message(first, [])
+                malformed = {"id": 1, "result": {"data": None}}
+                router.handle_upstream_message(router.CONTROL_PROFILE, malformed)
+                output.assert_called_with(malformed)
+                log.assert_called_with("model/list owner=control invalid_shape")
+                self.assertNotIn("private-", str(log.call_args_list))
+                self.assertEqual(output.call_count, 5)
+                self.assertEqual(upstream.call_count, 5)
+                self.assertFalse(router.client_pending)
+                with mock.patch.object(router, "MODEL_DIAGNOSTICS", False):
+                    log.reset_mock()
+                    router.forward_client_message(first, [])
+                    router.handle_upstream_message(router.CONTROL_PROFILE, response)
+                    log.assert_not_called()
 
     def test_normal_input_accepts_both_framings(self) -> None:
         message = {"id": 1, "method": "model/list", "params": {}}
@@ -531,7 +776,7 @@ print(module.allocate_profile_for_project_root(sys.argv[2]))
             "/workspace/demo",
             ["-c", "features.code_mode_host=true", "app-server", "--listen", "127.0.0.1:1", "--stdio"],
         )
-        selection = router.CodexSelection("/workspace/demo/codex", "project-local", "codex 2.0")
+        selection = router.CodexSelection("/workspace/demo/codex", "project-local", "codex 2.0", "project-local")
         self.assertEqual(
             upstream.child_args(selection),
             ["/workspace/demo/codex", "-c", "features.code_mode_host=true", "app-server"],
@@ -779,6 +1024,31 @@ class SwitchFailureTests(RouterTestCase):
     write_fake_app_server = ProfileAndLifecycleTests.write_fake_app_server
     start_fake_upstream = ProfileAndLifecycleTests.start_fake_upstream
 
+    def test_busy_switch_defers_reselection_and_reuses_live_process(self):
+        upstream, old, _, env = self.start_fake_upstream()
+        original_pid = upstream.proc.pid
+        policy = dict(upstream.applied_policy)
+        target = router.replace(old, version="codex new")
+        with mock.patch.object(upstream, "ensure"), mock.patch.object(
+            upstream, "app_server_env", return_value=env
+        ), mock.patch.object(router, "project_policy_for", return_value=policy), mock.patch.object(
+            router, "resolve_upstream_codex", return_value=target
+        ) as resolve:
+            upstream.start()
+            upstream.ensure_policy_current()
+            policy.pop("policyToken")
+            policy["projectCodexModeRevision"] = policy["codexModeRevision"] = 8
+            router.client_pending["busy"] = (upstream.profile, "turn/start")
+            upstream.ensure_policy_current()
+            resolve.assert_not_called()
+            self.assertEqual(router.profile_map[upstream.profile]["switchStatus"], "pending")
+            self.assertEqual(router.profile_map[upstream.profile]["codexChannel"], old.channel)
+            router.client_pending.clear()
+            upstream.ensure_policy_current()
+            resolve.assert_called_once()
+            self.assertNotEqual(upstream.proc.pid, original_pid)
+            self.assertEqual(upstream.selection, target)
+
     def test_switch_probe_failure_keeps_the_live_old_process(self) -> None:
         upstream, old, _target, env = self.start_fake_upstream()
         old_pid = upstream.proc.pid
@@ -820,6 +1090,7 @@ class SwitchFailureTests(RouterTestCase):
         self.assertNotEqual(upstream.proc.pid, old_pid)
         self.assertIsNone(upstream.proc.poll())
         state = router.profile_map[upstream.profile]
+        self.assertEqual(state["codexChannel"], old.channel)
         self.assertEqual(state["switchStatus"], "failed")
         self.assertEqual(state["configuredCodexMode"], "legacy")
         self.assertEqual(state["desiredCodexMode"], "app-wsl")
@@ -861,6 +1132,7 @@ class SwitchFailureTests(RouterTestCase):
         self.assertEqual(state["codexPath"], old.path)
         self.assertEqual(state["codexSource"], old.source)
         self.assertEqual(state["codexVersion"], old.version)
+        self.assertEqual(state["codexChannel"], old.channel)
         self.assertEqual(state["configuredCodexMode"], "legacy")
         self.assertEqual(state["desiredCodexMode"], "app-wsl")
         self.assertEqual(state["configuredGlobalCodexMode"], "app-wsl")
@@ -873,6 +1145,7 @@ class SwitchFailureTests(RouterTestCase):
         self.assertNotEqual(state["desiredPolicyToken"], state["appliedPolicyToken"])
         self.assertEqual(state["desiredRevision"], 7)
         self.assertEqual(state["appliedRevision"], 7)
+        self.assertEqual(state["codexChannel"], old.channel)
         self.assertEqual(state["switchStatus"], "failed")
         self.assertFalse(state["activeAvailable"])
         self.assertIn("injected initialize failure", state["lastSwitchError"])

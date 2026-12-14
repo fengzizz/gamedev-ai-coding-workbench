@@ -47,7 +47,7 @@ def select(env):
     if os.environ.get("STARTUP_TEST_SELECTION_FAILURE") == "1":
         raise RuntimeError("Managed CLI unavailable")
     return router.CodexSelection(os.environ["STARTUP_TEST_BACKEND"],
-                                 "app-wsl", "test-version")
+                                 "app-wsl", "codex-cli 1.2.3")
 
 router.resolve_app_wsl_codex = select
 router.load_thread_map = forbidden
@@ -55,7 +55,14 @@ router.load_profile_map = forbidden
 router.forward_client_message = forbidden
 events = []
 
-if mode == "routing":
+if mode == "probe":
+    def probe(env, source, *, managed_only, quiet):
+        assert quiet
+        if managed_only:
+            raise router.SelectionError("invalid", "private-detail")
+        return router.CodexSelection("/example/codex", source, "codex-cli 2.0.0", "manual-stable")
+    router.select_public_candidate = probe
+elif mode == "routing":
     router.resolve_app_wsl_codex = forbidden
     router.load_thread_map = lambda: events.append("thread-map")
     router.load_profile_map = lambda: events.append("profile-map")
@@ -78,7 +85,7 @@ elif mode == "internal":
     router.run_global_probe_mode = internal
 
 code = router.main()
-if mode != "startup":
+if mode not in ("startup", "probe"):
     print(json.dumps(events))
 raise SystemExit(code)
 """
@@ -225,6 +232,18 @@ class StartupConfigTests(unittest.TestCase):
             {"message": message, "args": ["app-server"]},
             "stdin-eof",
         ])
+
+    def test_cli_probes_do_not_create_session_state(self):
+        version = self.invoke(["--desktop-probe-version"])
+        self.assertEqual(version.returncode, 0, version.stderr)
+        self.assertEqual(version.stdout, b"codex-cli 1.2.3\n")
+        result = self.invoke(["--probe-public-selection"], mode="probe")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(result.stdout.splitlines()), 1)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["public"]["channel"], "manual-stable")
+        self.assertEqual(report["managed"], {"ok": False, "reason": "invalid"})
+        self.assertFalse(self.state.exists())
 
     def test_existing_internal_modes_keep_priority_and_arguments(self):
         for args in [

@@ -53,9 +53,56 @@ def is_plugin_cache_path(relative: Path) -> bool:
     return len(relative.parts) >= 4 and relative.parts[1:4] == ("home", "plugins", "cache")
 
 
-strict = sys.argv[2:] == ["--strict"]
-if sys.argv[2:] not in ([], ["--strict"]):
-    raise SystemExit("usage: desktop-router-status.sh [--strict]")
+def probe_cli(root: Path) -> dict:
+    try:
+        result = subprocess.run(
+            [str(root / "codex-desktop-router.py"), "--probe-public-selection"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=20, check=True,
+        )
+        report = json.loads(result.stdout)
+        for role in ("public", "managed"):
+            item = report[role]
+            if item["ok"] is True:
+                if not all(isinstance(item[field], str) and item[field] for field in ("path", "version", "channel", "source")):
+                    return {}
+            elif item["ok"] is not False or item["reason"] not in ("unavailable", "invalid", "changed_during_probe"):
+                return {}
+        return report
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+        return {}
+
+
+def selection_changed(entry: dict, report: dict) -> str:
+    if entry.get("switchStatus") in ("pending", "failed") or entry.get("activeAvailable") is False:
+        return "unknown"
+    source = entry.get("codexSource")
+    if source == "project-local":
+        return "n/a"
+    if source == "app-wsl":
+        candidate = report.get("managed")
+    elif source in ("public-control", "public-fallback"):
+        candidate = report.get("public")
+    else:
+        return "unknown"
+    if not candidate or not candidate["ok"]:
+        return "unknown"
+    complete = True
+    for field, key in (("codexPath", "path"), ("codexVersion", "version"), ("codexChannel", "channel")):
+        previous = entry.get(field)
+        if not isinstance(previous, str) or previous in ("", "unknown"):
+            complete = False
+        elif key == "path":
+            if os.path.normpath(previous) != os.path.normpath(candidate[key]):
+                return "true"
+        elif previous != candidate[key]:
+            return "true"
+    return "false" if complete else "unknown"
+
+
+options = sys.argv[2:]
+if len(set(options)) != len(options) or set(options) - {"--strict", "--probe-cli"}:
+    raise SystemExit("usage: desktop-router-status.sh [--strict] [--probe-cli]")
+strict = "--strict" in options
 
 runtime_root = Path(sys.argv[1]).expanduser().resolve(strict=False)
 bridge = None
@@ -390,6 +437,21 @@ print(f"wsl_WSLENV_status={value_status(os.environ.get('WSLENV'))}")
 print(f"windows_CODEX_CLI_PATH_status={value_status(windows_cli)}")
 print(f"windows_CODEX_RUNTIME_ROOT_status={value_status(windows_runtime)}")
 print(f"windows_WSLENV_status={value_status(windows_wslenv)}")
+report = {}
+if "--probe-cli" in options:
+    report = probe_cli(runtime_root)
+    for role in ("public", "managed"):
+        item = report.get(role, {"ok": False, "reason": "probe_failed"})
+        print(f"cli_probe_status={role} ok={str(item['ok']).lower()} "
+              f"next_version={safe_text(item.get('version', ''))} next_channel={safe_text(item.get('channel', ''))} "
+              f"reason={item.get('reason', '')}")
+control = profile_map.get("desktop-control")
+if not isinstance(control, dict):
+    control = {}
+print(f"control_cli_status=last_source={safe_text(control.get('codexSource', ''))} "
+      f"last_version={safe_text(control.get('codexVersion', ''))} "
+      f"last_channel={safe_text(control.get('codexChannel', 'unknown'))} "
+      f"selection_changed={selection_changed(control, report)}")
 for root, entry in sorted(policy_projects.items()):
     matching = [value for value in profile_map.values() if isinstance(value, dict) and value.get("projectRoot") == root]
     active = matching[0] if matching else {}
@@ -402,7 +464,9 @@ for root, entry in sorted(policy_projects.items()):
         f"applied_revision={active.get('appliedRevision', '')} "
         f"switch_status={active.get('switchStatus', 'not-started')} "
         f"active_source={active.get('codexSource', '')} "
-        f"active_version={safe_text(active.get('codexVersion', ''))}"
+        f"active_version={safe_text(active.get('codexVersion', ''))} "
+        f"last_channel={safe_text(active.get('codexChannel', 'unknown'))} "
+        f"selection_changed={selection_changed(active, report)}"
     )
 for message in warnings:
     print("warning=" + safe_text(message))
