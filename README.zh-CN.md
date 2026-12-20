@@ -37,3 +37,7 @@ Runtime Router 将同一个 Codex App 的请求交给相应工程的 WSL Codex �
 这两套工具源于作者长期从事虚幻引擎游戏客户端开发时遇到的实际需求。作者不熟悉 Python 和 Linux，两套工具的部署由 AI 执行。部署前，作者用 Cat Plan 让 AI 写清它对需求的理解、选用方案的依据和验证方法，再逐项审阅、提出修订并确认执行。
 
 Cat Plan 是 [Associate Cat](https://github.com/fengzizz/associate-cat) 的规划技能，适合处理日常零散的中小需求。协作可以从一个具体需求开始。AI 分析问题、提出思路并整理方案，用户提出要求、审阅思路和计划，再通过反馈修正方案。
+
+## 许可证
+
+[MITNC](LICENSE)

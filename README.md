@@ -37,3 +37,7 @@ The two tools can be deployed independently. The guides draw on deployment exper
 The tools grew out of the author's years of work developing Unreal Engine game clients. With limited experience in Python and Linux, the author used AI to deploy both tools. Before deployment, the author used Cat Plan to ask the AI to explain its understanding of the requirements, the reason for its proposed approach, and how it would verify the result. The author then reviewed the plan, requested revisions, and approved it for execution.
 
 Cat Plan is a planning skill from [Associate Cat](https://github.com/fengzizz/associate-cat) for everyday small and medium-sized tasks. Collaboration can start with a specific request. The AI investigates the problem, proposes an approach, and drafts the plan. The user sets the requirements, reviews the approach and plan, and provides feedback to refine it.
+
+## License
+
+[MITNC](LICENSE)
